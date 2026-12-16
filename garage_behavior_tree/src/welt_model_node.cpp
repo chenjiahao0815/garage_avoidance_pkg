@@ -34,6 +34,13 @@ void WeltModelNode::on_tick()
   setOutput("state", garage_utils_msgs::msg::State::WELT);
 }
 
+BT::NodeStatus WeltModelNode::on_aborted()
+{
+  // 贴边动作已结束，交给后续节点用实际停车位姿判断能否让车通过。
+  RCLCPP_INFO(node_->get_logger(), "Welt 返回 ABORTED，进入实际停车位姿复查");
+  return BT::NodeStatus::SUCCESS;
+}
+
 }  // namespace nav2_behavior_tree
 
 #include "behaviortree_cpp_v3/bt_factory.h"

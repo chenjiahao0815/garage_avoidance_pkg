@@ -16,7 +16,7 @@ public:
         GenerateModel(rclcpp::Node::SharedPtr node);
         ~GenerateModel();
 
-        void process_(const std::vector<std::vector<Point>>& rects, double dis_thr);
+        void process_(const std::vector<std::vector<Point>>& rects, double dis_thr, bool start_in_first = false);
 
         void set_robot_and_car_pose(const double& robot_x, const double& robot_y, const double& car_x, const double& car_y);
         int get_nearest_edge_index(double x, double y, std::vector<Edge> edges);
@@ -88,6 +88,7 @@ private:
         rclcpp::Node::SharedPtr            node_;
         int                                index;      // 生成points时的索引值。
         double                             dis_thr_;
+        bool                               start_in_first_{false};
 
         double car_pose_x_;
         double car_pose_y_;

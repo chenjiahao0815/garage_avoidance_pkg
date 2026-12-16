@@ -113,14 +113,11 @@ public:
    */
   bool on_cleanup()
   {
-    bool ok = true;
-    if (!bt_action_server_->on_cleanup()) {
-      ok = false;
-    }
-
+    // 车辆订阅的回调组属于行为树的客户端节点，必须在销毁该节点前移出执行器。
+    const bool navigator_ok = cleanup();
+    const bool server_ok = bt_action_server_->on_cleanup();
     bt_action_server_.reset();
-
-    return cleanup() && ok;
+    return navigator_ok && server_ok;
   }
 
   /**

@@ -2,6 +2,9 @@
 #define GARAGE_UTILS__COMPUTE_RIGHT_EDGE_PATH_HPP_
 
 #include <functional>
+#include <mutex>
+#include "geometry_msgs/msg/polygon_stamped.hpp"
+#include "nav2_msgs/msg/costmap.hpp"
 #include <memory>
 #include <thread>
 #include <cmath>
@@ -29,6 +32,8 @@
 namespace garage_utils_pkg
 {
     
+struct StartPolygon;
+
 class ComputeRightEdgePathActionServer : public rclcpp::Node
 {
 public:
@@ -38,8 +43,6 @@ public:
   explicit ComputeRightEdgePathActionServer(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
   ~ComputeRightEdgePathActionServer();
 
-  size_t get_current_polygon_index(double x, double y, std::vector<geometry_msgs::msg::Polygon> polygons);
-  std::vector<Point> generate_first_polygon(double robot_x, double robot_y, double car_x, double car_y, std::vector<geometry_msgs::msg::Polygon> &polygons);
   bool get_map_robot_tf();
   bool allow_inverse_{false};  // 允许生成相反方向的路径，主要用于机器人无法调头的情况。
   bool robot_need_turn_{false}; // 汽车在机器人行进方向上，机器人是否需要调头
@@ -61,6 +64,8 @@ public:
 
   void handle_accepted(const std::shared_ptr<GoalHandleComputeRightEdgePath> goal_handle);
 
+  void generate_rectangle_path(double robot_x, double robot_y, double car_x, double car_y,
+    const geometry_msgs::msg::Pose & robot_pose, const FootprintCheck & checker, PathSearchReport & report);
   void execute(const std::shared_ptr<GoalHandleComputeRightEdgePath> goal_handle);
 
   double distance(double x1, double y1, double x2, double y2)
@@ -180,8 +185,6 @@ int selectRightEdge(const EnhancedRect& rect,
 
   bool isPointOnSegment(double px, double py, double x1, double y1, double x2, double y2);
 
-  bool isPointInPolygon(double px, double py, const std::vector<std::pair<double, double>>& polygon);
-
   // 求解一个点到一条线段的距离：判断点到直线的垂线是否在线段上 1、在，返回点到直线的距离；2、不在，返回点到线段的两个端点的距离的平均值。
   double point_to_line_distance_smart(double point_x, double point_y, double line_pt1_x, double line_pt1_y, double line_pt2_x, double line_pt2_y);
 
@@ -190,6 +193,10 @@ int selectRightEdge(const EnhancedRect& rect,
   double theta_between_two_edges(Point seg1_pt1, Point seg1_pt2, Point seg2_pt1, Point seg2_pt2);
 
 private:
+  StartPolygon selectStartPolygon(double x, double y, const std::vector<geometry_msgs::msg::Polygon> & polygons);
+  std::vector<Point> generate_first_polygon(double robot_x, double robot_y, double car_x, double car_y,
+    const geometry_msgs::msg::Polygon & polygon_first);
+
   rclcpp_action::Server<ComputeRightEdgePath>::SharedPtr action_server_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
 
@@ -204,9 +211,17 @@ private:
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   tf2::Transform map_robot_tf;
 
-  GenerateModel * model_generator_;
-  ShortestPathSearch * path_searcher_;
-  GeneratePath * path_generator_;
+  GenerateModel * model_generator_{nullptr};
+  ShortestPathSearch * path_searcher_{nullptr};
+  GeneratePath * path_generator_{nullptr};
+  std::mutex execution_mutex_;
+  std::mutex map_mutex_;
+  garage_road_model::msg::RoadModelArray::ConstSharedPtr road_models_;
+  rclcpp::Subscription<garage_road_model::msg::RoadModelArray>::SharedPtr road_models_sub_;
+  nav2_msgs::msg::Costmap::ConstSharedPtr costmap_;
+  geometry_msgs::msg::PolygonStamped::ConstSharedPtr footprint_;
+  rclcpp::Subscription<nav2_msgs::msg::Costmap>::SharedPtr costmap_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr footprint_sub_;
 
   std::vector<EnhancedRect> rects_origin;
   std::vector<EnhancedRect> rects_ordered;

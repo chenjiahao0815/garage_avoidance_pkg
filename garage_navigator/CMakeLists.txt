@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.5)
 project(garage_navigator)
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 find_package(nav2_common REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
@@ -14,6 +15,7 @@ find_package(nav2_core REQUIRED)
 find_package(nav2_behavior_tree REQUIRED)
 find_package(garage_behavior_tree REQUIRED)
 find_package(garage_utils_msgs REQUIRED)
+find_package(capella_ros_msg REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(nlohmann_json REQUIRED)
@@ -35,6 +37,7 @@ set(library_name ${executable_name}_core)
 
 set(dependencies
   ament_cmake
+  ament_index_cpp
   rclcpp
   rclcpp_action
   rclcpp_lifecycle
@@ -44,6 +47,7 @@ set(dependencies
   nav2_util
   nav2_core
   garage_utils_msgs
+  capella_ros_msg
   nav2_behavior_tree
   garage_behavior_tree
   tf2_ros
@@ -54,6 +58,7 @@ set(dependencies
 add_library(${library_name} SHARED
   src/bt_garage_navigator.cpp
   src/garage_vehicle_avoidance.cpp
+  src/target_vehicle.cpp
 )
 
 ament_target_dependencies(${executable_name}

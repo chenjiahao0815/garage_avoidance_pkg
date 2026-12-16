@@ -14,8 +14,9 @@ namespace garage_utils_pkg
                 RCLCPP_INFO(node_->get_logger(), " [generate_model] GenerateModel destructor.");
         }
 
-        void GenerateModel::process_(const std::vector<std::vector<Point>>& rects, double dis_thr)
+        void GenerateModel::process_(const std::vector<std::vector<Point>>& rects, double dis_thr, bool start_in_first)
         {
+                start_in_first_ = start_in_first;
                 this->rects_ = rects;
                 this->dis_thr_ = dis_thr;
                 index = 0;
@@ -918,7 +919,9 @@ namespace garage_utils_pkg
                         }
                 }
 
-                int robot_edge_index = get_nearest_edge_index(robot_pose_x_, robot_pose_y_, edges);
+                // 已选定并裁剪的起始通道放在首位。仅道外接入时再按中心线距离找起点。
+                const int robot_edge_index = start_in_first_ ? 0 :
+                    get_nearest_edge_index(robot_pose_x_, robot_pose_y_, edges);
                 std::stringstream ss;
                 ss << "can not find edge index for robot pose (" << robot_pose_x_ << ", " << robot_pose_y_ << ").";
                 assert_(robot_edge_index != -1, ss.str());

@@ -3,6 +3,7 @@
 
 #include <string>
 #include <vector>
+#include "garage_navigator/target_vehicle.hpp"
 #include <memory>
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
@@ -106,6 +107,11 @@ protected:
    * @param goal Action template's goal message to process
    */
   void initializeGoalPose(ActionT::Goal::ConstSharedPtr goal);
+
+  TargetVehicle target_vehicle_;
+  rclcpp::CallbackGroup::SharedPtr target_group_;
+  rclcpp::executors::SingleThreadedExecutor target_executor_;
+  rclcpp::Subscription<capella_ros_msg::msg::CarDetectArray>::SharedPtr target_sub_;
 
   rclcpp::Time start_time_;
 

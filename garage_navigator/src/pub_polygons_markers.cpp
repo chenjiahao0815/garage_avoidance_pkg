@@ -38,18 +38,18 @@ int main(int argc, char **argv)
                         msg.color.g = 0.0;
                         msg.color.b = 1.0;
                         msg.color.a = 1.0;
-                        for (int i = 0; i < (int)polygons_msg.polygons.size(); i++)
+                        for (const auto & polygon : polygons_msg.polygons)
                         {                
-                                for (int j = 0; j < 4; j++)
+                                for (size_t j = 0; j < polygon.points.size(); ++j)
                                 {
                                         geometry_msgs::msg::Point p_start;
-                                        p_start.x = polygons_msg.polygons[i].points[j].x;
-                                        p_start.y = polygons_msg.polygons[i].points[j].y;
+                                        p_start.x = polygon.points[j].x;
+                                        p_start.y = polygon.points[j].y;
                                         p_start.z = 0.0;
                                         msg.points.push_back(p_start);
                                         geometry_msgs::msg::Point p_end;
-                                        p_end.x = polygons_msg.polygons[i].points[(j+1)%4].x;
-                                        p_end.y = polygons_msg.polygons[i].points[(j+1)%4].y;
+                                        p_end.x = polygon.points[(j + 1) % polygon.points.size()].x;
+                                        p_end.y = polygon.points[(j + 1) % polygon.points.size()].y;
                                         p_end.z = 0.0;
                                         msg.points.push_back(p_end);
                                 }

@@ -11,7 +11,9 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(garage_utils_msgs REQUIRED)
+find_package(garage_road_model REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(nav2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2 REQUIRED)
@@ -24,6 +26,7 @@ set(dependencies
   rclcpp_components
   garage_utils_msgs
   nav_msgs
+  nav2_msgs
   geometry_msgs
   tf2_geometry_msgs
   tf2
@@ -54,17 +57,18 @@ target_include_directories(shortest_path_search PUBLIC
 ament_target_dependencies(shortest_path_search ${dependencies})
 
 add_library(generate_path SHARED
-  src/generate_path.cpp)
+  src/generate_path.cpp src/footprint_check.cpp src/fitted_edge_path.cpp)
 target_include_directories(generate_path PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-ament_target_dependencies(generate_path ${dependencies})
+ament_target_dependencies(generate_path ${dependencies} garage_road_model)
+target_link_libraries(generate_path garage_road_model::road_model_core)
 
 add_library(compute_right_edge_path_server SHARED src/compute_right_edge_path.cpp)
 target_include_directories(compute_right_edge_path_server PRIVATE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-ament_target_dependencies(compute_right_edge_path_server ${dependencies})
+ament_target_dependencies(compute_right_edge_path_server ${dependencies} garage_road_model)
 target_link_libraries(compute_right_edge_path_server generate_model shortest_path_search generate_path)
 rclcpp_components_register_node(
   compute_right_edge_path_server PLUGIN "garage_utils_pkg::ComputeRightEdgePathActionServer" 
