@@ -2,6 +2,7 @@ import os
 from ament_index_python import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import Node
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch.actions import DeclareLaunchArgument
 from nav2_common.launch import RewrittenYaml
@@ -40,17 +41,21 @@ def generate_launch_description():
     log_level_arg = DeclareLaunchArgument('log_level', default_value='info', description='define compute_right_edge_path_action_server node log level')
 
     # 获取环境变量值
-    off_set = get_environment_value("COMPUTE_RIGHT_EDGE_PATH_OFFSET", "0.8")
     resolution = get_environment_value("COMPUTE_RIGHT_EDGE_PATH_RESOLUTION", "1.0")
     allow_inverse = get_environment_value("COMPUTE_RIGHT_EDGE_PATH_ALLOW_INVERSE", "False")
 
     # 参数替换配置 - 确保值为字符串类型
     param_substitutions = {
-        "offset": str(off_set),
         "resolution": str(resolution),
         "allow_inverse": str(allow_inverse).lower(),
     }    
     
+    # 偏移默认值使用 YAML，只有显式设置的环境变量才覆盖。
+    for parameter in ("offset_min", "offset_max", "offset_step"):
+        env_name = "COMPUTE_RIGHT_EDGE_PATH_" + parameter.upper()
+        if env_name in os.environ:
+            param_substitutions[parameter] = os.environ[env_name]
+
     # 配置参数文件
     configured_params = RewrittenYaml(
         source_file=params_file_path,
@@ -70,6 +75,11 @@ def generate_launch_description():
         arguments=['--ros-args', '--log-level', ['compute_right_edge_path_action_server:=', LaunchConfiguration('log_level')]]
     )
    
+    launch_description.add_action(DeclareLaunchArgument('start_road_model', default_value='true'))
+    launch_description.add_action(Node(
+        package='garage_road_model', executable='road_model_node', name='garage_road_model',
+        parameters=[os.path.join(get_package_share_directory('garage_road_model'), 'config', 'params.yaml')],
+        condition=IfCondition(LaunchConfiguration('start_road_model')), output='screen', respawn=True))
     launch_description.add_action(log_level_arg)
     launch_description.add_action(compute_right_edge_path_server_node)
 

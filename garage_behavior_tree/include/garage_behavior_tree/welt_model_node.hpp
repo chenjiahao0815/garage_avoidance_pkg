@@ -32,6 +32,7 @@ public:
    * @brief Function to perform some user-defined operation on tick
    */
   void on_tick() override;
+  BT::NodeStatus on_aborted() override;
   
   static BT::PortsList providedPorts()
   {

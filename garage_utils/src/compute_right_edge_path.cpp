@@ -1,4 +1,7 @@
 #include "garage_utils/compute_right_edge_path.hpp"
+#include "start_polygon.hpp"
+#include <chrono>
+#include <stdexcept>
 
 namespace garage_utils_pkg
 {
@@ -14,6 +17,25 @@ namespace garage_utils_pkg
                 this->tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
                 this->tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*this->tf_buffer_);                
                 
+                using RoadModels = garage_road_model::msg::RoadModelArray;
+                road_models_sub_ = create_subscription<RoadModels>(
+                    "/garage_road_models", rclcpp::QoS(1).reliable().transient_local(),
+                    [this](RoadModels::ConstSharedPtr msg) {
+                        std::lock_guard<std::mutex> lock(map_mutex_);
+                        road_models_ = std::move(msg);
+                    });
+                costmap_sub_ = create_subscription<nav2_msgs::msg::Costmap>(
+                    "/global_costmap/costmap_raw", rclcpp::QoS(1).best_effort(),
+                    [this](nav2_msgs::msg::Costmap::ConstSharedPtr msg) {
+                        std::lock_guard<std::mutex> lock(map_mutex_);
+                        costmap_ = msg;
+                    });
+                footprint_sub_ = create_subscription<geometry_msgs::msg::PolygonStamped>(
+                    "/global_costmap/published_footprint", rclcpp::QoS(1).best_effort(),
+                    [this](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
+                        std::lock_guard<std::mutex> lock(map_mutex_);
+                        footprint_ = msg;
+                    });
                 std::vector<geometry_msgs::msg::Polygon>().swap(polygons_);
 
                 auto callback_group = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -33,6 +55,7 @@ namespace garage_utils_pkg
         {
                 delete path_searcher_;
                 delete model_generator_;
+                delete path_generator_;
         }
 
         void ComputeRightEdgePathActionServer::init_params()
@@ -43,7 +66,9 @@ namespace garage_utils_pkg
                 this->declare_parameter<double>("robot_x_test", 0.0);
                 this->declare_parameter<double>("robot_y_test", 3.5);
                 this->declare_parameter<bool>("strict_mode", true);                
-                this->declare_parameter<double>("offset", 0.8);
+                this->declare_parameter<double>("offset_min", 0.7);
+                this->declare_parameter<double>("offset_max", 4.0);
+                this->declare_parameter<double>("offset_step", 0.5);
                 this->declare_parameter<double>("resolution", 1.0);
                 this->declare_parameter<bool>("allow_inverse", false);
 
@@ -53,7 +78,7 @@ namespace garage_utils_pkg
                 this->robot_x_test = this->get_parameter_or("robot_x_test", 0.0);
                 this->robot_y_test = this->get_parameter_or("robot_y_test", 3.5);
                 this->strict_mode = this->get_parameter_or("strict_mode", true);
-                this->offset_ = this->get_parameter_or("offset", 0.8);
+                this->offset_ = this->get_parameter_or("offset_min", 0.7);
                 this->resolution_ = this->get_parameter_or("resolution", 1.0);
                 this->allow_inverse_ = this->get_parameter_or("allow_inverse", false);
 
@@ -64,7 +89,7 @@ namespace garage_utils_pkg
                 RCLCPP_INFO(get_logger(), "robot_y_test: %f", robot_y_test);
                 RCLCPP_INFO(get_logger(), "test: %s", test?"true":"false");
                 RCLCPP_INFO(get_logger(), "strict_mode: %s", strict_mode?"true":"false");
-                RCLCPP_INFO(get_logger(), "offset: %f", this->offset_);
+                RCLCPP_INFO(get_logger(), "offset_min: %f", this->offset_);
                 RCLCPP_INFO(get_logger(), "resolution: %f", this->resolution_);
                 RCLCPP_INFO(get_logger(), "allow_inverse: %s", allow_inverse_?"true":"false");
                 RCLCPP_INFO(get_logger(), "------------------------------------- ");
@@ -107,26 +132,7 @@ namespace garage_utils_pkg
         {
                 (void)uuid;
 
-                if (!this->model_generator_)
-                {
-                        RCLCPP_INFO(get_logger(), "init [ model_generator_, path_searcher_, path_generator_ ] .");
-                        auto node_ptr = shared_from_this();
-                        this->model_generator_ = new GenerateModel(node_ptr);
-                        this->path_searcher_ = new ShortestPathSearch(node_ptr);
-                        this->path_generator_ = new GeneratePath(node_ptr);
-                }
-
-                RCLCPP_INFO(this->get_logger(), "Received goal request with %ld polygons, the pose of car (%f, %f).", 
-                        goal->polygons.size(), goal->car_pose.pose.position.x, goal->car_pose.pose.position.y);
-
-                // 保存car_pose和polygons
-                this->car_pose_ = goal->car_pose;
-                this->polygons_ = goal->polygons;
-
-                // 打印 goal里的polygons
-                RCLCPP_INFO(get_logger(), "print polygons in origin goal.");
-                print_polygons(polygons_);
-
+                RCLCPP_INFO(get_logger(), "Received goal with %zu polygons", goal->polygons.size());
                 return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;                
         }
 
@@ -147,26 +153,47 @@ namespace garage_utils_pkg
 
         void ComputeRightEdgePathActionServer::execute(const std::shared_ptr<GoalHandleComputeRightEdgePath> goal_handle)
         {
-                // define result
+                std::lock_guard<std::mutex> execution_lock(execution_mutex_);
+                const auto started = std::chrono::steady_clock::now();
+                PathSearchReport report;
+                path_.poses.clear();
                 auto result = std::make_shared<garage_utils_msgs::action::ComputeRightEdgePath::Result>();
 
                 try
                 {
+                        polygons_ = goal_handle->get_goal()->polygons;
+                        car_pose_ = goal_handle->get_goal()->car_pose;
+                        path_inverse_ = false;
+                        auto node_ptr = shared_from_this();
+                        if (!model_generator_) {model_generator_ = new GenerateModel(node_ptr);}
+                        if (!path_searcher_) {path_searcher_ = new ShortestPathSearch(node_ptr);}
+                        if (!path_generator_) {path_generator_ = new GeneratePath(node_ptr);}
+
+                        garage_road_model::msg::RoadModelArray::ConstSharedPtr models;
+                        nav2_msgs::msg::Costmap::ConstSharedPtr map;
+                        geometry_msgs::msg::PolygonStamped::ConstSharedPtr footprint;
+                        {
+                            std::lock_guard<std::mutex> lock(map_mutex_);
+                            models = road_models_;
+                            map = costmap_;
+                            footprint = footprint_;
+                        }
+                        if (!map || !footprint) {
+                            throw std::runtime_error("尚未收到代价地图或 footprint");
+                        }
+                        const auto local_footprint = tf_buffer_->transform(*footprint,
+                            "base_link", tf2::durationFromSec(0.1));
+                        FootprintCheck checker(*map, local_footprint.polygon);
+
                         // 检查goal的合法性
                         std::string reason;
                         if (!goal_checker(goal_handle->get_goal(), reason))
                         {
-                                RCLCPP_INFO(this->get_logger(), "reject the goal, for reason: %s", reason.c_str());
-                                auto result = std::make_shared<ComputeRightEdgePath::Result>();
-                                result->reason = reason;
-                                result->success = false;
-                                goal_handle->abort(result);
-                                return;
+                                throw std::runtime_error(reason);
                         }
                         
                         RCLCPP_INFO(get_logger(), "Begin to compute path following right edge.");
                         const auto goal = goal_handle->get_goal();
-                        auto feedback = std::make_shared<ComputeRightEdgePath::Feedback>();
 
                         // 根据car和机器人的位置，截断其所在的polygon
                         while(!get_map_robot_tf())
@@ -199,119 +226,109 @@ namespace garage_utils_pkg
                                 robot_y = robot_y_test;
                         }
                         
-                        // RCLCPP_INFO(get_logger(), "robot_pose: (%f, %f)", robot_x, robot_y);
+                        geometry_msgs::msg::Pose robot_pose;
+                        robot_pose.position.x = robot_x;
+                        robot_pose.position.y = robot_y;
+                        robot_pose.orientation = tf2::toMsg(map_robot_tf.getRotation());
+                        const bool fitted = std::any_of(polygons_.begin(), polygons_.end(),
+                            [](const auto & poly) {return poly.points.size() != 4;});
+                        if (fitted) {
+                            path_generator_->process_fitted(polygons_, {car_x, car_y}, path_inverse_,
+                                robot_pose, checker, report, models.get());
+                        } else {
+                            generate_rectangle_path(robot_x, robot_y, car_x, car_y, robot_pose, checker, report);
+                        }
+                        this->path_ = path_generator_->get_path();
 
-                        // size_t current_index = get_current_polygon_index(robot_x, robot_y, polygons_);
-                        // RCLCPP_INFO(get_logger(), "current_index: %ld", current_index);
-                        // auto polygon_first = this->polygons_[current_index];                
-                        // this->polygons_.erase(polygons_.begin() + current_index);
+                        // 给path添加时间戳
+                        auto stamp = this->get_clock()->now();
+                        this->path_.header.stamp = stamp;
+                        for (size_t i = 0; i < this->path_.poses.size(); i++)
+                        {
+                                this->path_.poses[i].header.stamp = stamp;
+                                this->path_.poses[i].pose.position.z = i;
+                        }
 
-                        // // 找到起点边框的middle_long_line
-                        // EnhancedRect enhanced_rect;
-                        // for (size_t j = 0; j < polygon_first.points.size(); j++)
-                        // {
-                        //         Vertex vertex;
-                        //         vertex.x = polygon_first.points[j].x;
-                        //         vertex.y = polygon_first.points[j].y;
-                        //         enhanced_rect.vertices.push_back(vertex);
-                        // }
-                        // model_generator_->sortVertices(enhanced_rect);
-                        // model_generator_->generate_middle_long_line(enhanced_rect);
+                        if (goal_handle->is_canceling()) {
+                            result->reason = "算路已取消";
+                            goal_handle->canceled(result);
+                            RCLCPP_INFO(get_logger(), "[靠边路径] 已取消，原计划 %zu 点，已检查 %zu 点，返回 0 点", report.planned, report.checked);
+                            return;
+                        }
+                        // 4、publish path
+                        this->path_pub_->publish(this->path_);
 
-                        // RCLCPP_INFO(get_logger(), "print first enhanced rect info before cutting.");
-                        // print_rect(enhanced_rect);
+                        RCLCPP_INFO(get_logger(), "----- print path's poses -----");
+                        for (size_t i = 0; i < this->path_.poses.size(); i++)
+                        {
+                                RCLCPP_INFO(get_logger(), "poses: (%.1f, %.1f)",
+                                        this->path_.poses[i].pose.position.x,
+                                        this->path_.poses[i].pose.position.y);
+                        }
 
-                        // // 对起点边框进行切割
-                        // // 找到两条长边框(和middle_long_line的夹角最小的两条边)
-                        // std::vector<std::pair<Point, Point>> edges;
-                        // for (size_t i = 0; i < enhanced_rect.vertices.size(); i++)
-                        // {
-                        //         std::pair<Point, Point> edge;
-                        //         edge.first.first = enhanced_rect.vertices[i].x;
-                        //         edge.first.second = enhanced_rect.vertices[i].y;
-                        //         edge.second.first = enhanced_rect.vertices[ (i + 1) % 4].x;
-                        //         edge.second.second = enhanced_rect.vertices[(i + 1) % 4].y;
-                        //         edges.push_back(edge);
-                        // }
-                        // // 把edges按与middle_long_line的夹角按从小到大的顺序排序
-                        // std::sort(edges.begin(), edges.end(), 
-                        //         [enhanced_rect, this](std::pair<Point, Point>& edge1, std::pair<Point, Point>& edge2)
-                        //         {
-                        //                 return theta_between_two_edges(edge1.first, edge1.second,
-                        //                         enhanced_rect.middle_long_line[0], enhanced_rect.middle_long_line[1]) 
-                        //                         <
-                        //                         theta_between_two_edges(edge2.first, edge2.second,
-                        //                         enhanced_rect.middle_long_line[0], enhanced_rect.middle_long_line[1]) ;
-                        //         });
-                        // auto long_line1 = edges[0];
-                        // auto long_line2 = edges[1];
-                        // RCLCPP_INFO(get_logger(), "long line1 => [ (%f, %f), (%f, %f) ]", 
-                        //         long_line1.first.first, long_line1.first.second,
-                        //         long_line1.second.first, long_line1.second.second);
-                        // RCLCPP_INFO(get_logger(), "long line2 => [ (%f, %f), (%f, %f) ]", 
-                        //         long_line2.first.first, long_line2.first.second,
-                        //         long_line2.second.first, long_line2.second.second);
                         
-                        // // 选取原有的两个顶点
-                        // Point p1_selected, p2_selected;
+                        if (rclcpp::ok())
+                        {
+                                result->success = true;
+                                result->path = this->path_;
+                                result->poses = this->path_.poses;
+                                goal_handle->succeed(result);
+                                RCLCPP_INFO(get_logger(), "Goal succeed");
+                        }
+                }
+                catch(const std::exception& e)
+                {
+                        RCLCPP_ERROR(get_logger(), "catch std::exception: %s", e.what());
+                        result->success = false;
+                        result->reason = e.what();
+                        goal_handle->abort(result);
+                }
+                catch(const std::string& e)
+                {
+                        RCLCPP_INFO(get_logger(), "catch std::string exception: %s", e.c_str());
+                        result->success = false;
+                        result->reason = e;
+                        goal_handle->abort(result);
+                }
+                const double elapsed = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now()-started).count();
+                const size_t returned = result->success ? result->poses.size() : 0;
+                if (report.interrupted != 0) {
+                    RCLCPP_WARN(get_logger(),
+                        "[靠边路径] 原计划 %zu 点，已检查 %zu 点，返回前 %zu 点；第 %zu 点中断，参考位置=(%.3f, %.3f)，最大偏移=%.2f m，横向尝试 %zu 次，耗时 %.3f ms，最后失败原因=%s",
+                        report.planned, report.checked, returned, report.interrupted,
+                        report.x, report.y, get_parameter("offset_max").as_double(),
+                        report.attempts, elapsed, report.reason.c_str());
+                } else {
+                    RCLCPP_INFO(get_logger(),
+                        "[靠边路径] 原计划 %zu 点，已检查 %zu 点，返回 %zu 点，横向尝试 %zu 次，耗时 %.3f ms，结果=%s",
+                        report.planned, report.checked, returned, report.attempts, elapsed,
+                        result->success ? "完整通过，无中断" : result->reason.c_str());
+                }
+        }
 
-                        // double l1_x = long_line1.second.first - long_line1.first.first;
-                        // double l1_y = long_line1.second.second - long_line1.first.second;
-                        // double l2_x = long_line2.second.first - long_line2.first.first;
-                        // double l2_y = long_line2.second.second - long_line2.first.second;
-                        // double car_robot_x = robot_x - car_x;
-                        // double car_robot_y = robot_y - car_y;
-
-                        // double dot1, dot2;
-
-                        // dot1 = l1_x * car_robot_x + l1_y * car_robot_y;
-                        // if (dot1 > 0)
-                        // {
-                        //         p1_selected = long_line1.second;
-                        // }
-                        // else
-                        // {
-                        //         p1_selected = long_line1.first;
-                        // }
-
-                        // dot2 = l2_x * car_robot_x + l2_y * car_robot_y;
-                        // if (dot2 > 0)
-                        // {
-                        //         p2_selected = long_line2.second;
-                        // }
-                        // else
-                        // {
-                        //         p2_selected = long_line2.first;
-                        // }
-
-                        // RCLCPP_INFO(get_logger(), "dot1: %f, dot2: %f", dot1, dot2);
-                        // RCLCPP_INFO(get_logger(), "p1_selected: (%f, %f)", p1_selected.first, p1_selected.second);
-                        // RCLCPP_INFO(get_logger(), "p2_selected: (%f, %f)", p2_selected.first, p2_selected.second);
-
-                        // // 找到切割的矩形的另外两个点
-                        // Point p3_selected, p4_selected;
-                        // p3_selected = find_neareast_point(robot_x, robot_y, long_line1.first.first, long_line1.first.second, long_line1.second.first, long_line1.second.second);
-                        // p4_selected = find_neareast_point(robot_x, robot_y, long_line2.first.first, long_line2.first.second, long_line2.second.first, long_line2.second.second);
-
-                        // RCLCPP_INFO(get_logger(), "p3_selected: (%f, %f)", p3_selected.first, p3_selected.second);
-                        // RCLCPP_INFO(get_logger(), "p4_selected: (%f, %f)", p4_selected.first, p4_selected.second);
-
+        void ComputeRightEdgePathActionServer::generate_rectangle_path(
+            double robot_x, double robot_y, double car_x, double car_y,
+            const geometry_msgs::msg::Pose & robot_pose, const FootprintCheck & checker, PathSearchReport & report)
+        {
                         geometry_msgs::msg::Polygon polygon_first;
                         Point p1_selected, p2_selected, p3_selected, p4_selected;
-                        auto p_v = generate_first_polygon(robot_x, robot_y, car_x, car_y, this->polygons_);    //裁剪通道
-
-                        // bug fix p1==p3 || p2==p4
+                        StartPolygon start;
+                        auto cut_start = [&]() {
+                            if (polygons_.empty()) {throw std::runtime_error("没有剩余可裁剪的通道");}
+                            start = selectStartPolygon(robot_x, robot_y, polygons_);
+                            RCLCPP_INFO(get_logger(), "current_index: %zu", start.index);
+                            auto points = generate_first_polygon(robot_x, robot_y, car_x, car_y, polygons_[start.index]);
+                            polygons_.erase(polygons_.begin() + start.index);
+                            return points;
+                        };
+                        auto p_v = cut_start();
+                        // 起点恰好在通道末端，沿用原来的下一通道重试。
                         if (p_v[0] == p_v[2] || p_v[1] == p_v[3])
                         {
-                                // result->success = false;
-                                // result->path = nav_msgs::msg::Path();
-                                // result->poses = this->path_.poses;
-                                // goal_handle->abort(result);
-                                RCLCPP_INFO(get_logger(), "p1==p3 || p2==p4, need change index of start polygon.");
-                                p_v = generate_first_polygon(robot_x, robot_y, car_x, car_y, this->polygons_);
-                                // return;
+                                p_v = cut_start();
                         }
-                        
+
                         p1_selected = p_v[0];
                         p2_selected = p_v[1];
                         p3_selected = p_v[2];
@@ -361,7 +378,7 @@ namespace garage_utils_pkg
 
                         model_generator_->print_rects(rects);
                         model_generator_->set_robot_and_car_pose(robot_x, robot_y, car_x, car_y);
-                        model_generator_->process_(rects, dis_thr_);
+                        model_generator_->process_(rects, dis_thr_, start.inside);
                         auto points = model_generator_->get_points();
 
                         // 打印 model中的points
@@ -404,72 +421,26 @@ namespace garage_utils_pkg
                         }
                         RCLCPP_INFO(get_logger(), "filtered path : [ %s]", ss.str().c_str());
 
-                        // 3、根据遍历的路径顺序，逐段生成path
-                        std::vector<garage_utils_pkg::EnhancedPoint> points_ordered;
-                        for(size_t i = 0; i < path.size(); i++)
+                        // 3、按遍历顺序取点。重叠起点沿用裁剪方向，先去掉折回来车侧的路段，
+                        // 再生成侧边偏移点，避免把折返段的第一个点也拼进路径。
+                        std::vector<EnhancedPoint> points_ordered;
+                        for (int id : path)
                         {
-                                garage_utils_pkg::EnhancedPoint e_point;
-                                for (size_t j = 0; j < points.size(); j++)
+                                const auto point = std::find_if(points.begin(), points.end(),
+                                    [id](const EnhancedPoint & p) {return p.index == id;});
+                                if (point == points.end()) {throw std::runtime_error("路径引用了不存在的通道节点");}
+                                if (strict_mode && start.overlap && !points_ordered.empty())
                                 {
-                                        if (points[j].index == path[i])
-                                        {
-                                                e_point = points[j];
-                                                RCLCPP_INFO(get_logger(), "order: %d", path[i]);
-                                                RCLCPP_INFO(get_logger(), "points => index: %d, coord: (%f, %f)",
-                                                        points[j].index, points[j].coord.first, points[j].coord.second);
-                                                points_ordered.push_back(e_point);
-                                                break;
-                                        }
-                                } 
-                        }     
-                        
-                        path_generator_->process_(points_ordered, this->polygons_, this->path_inverse_);
-                        this->path_ = path_generator_->get_path();
-
-                        // 给path添加时间戳
-                        auto stamp = this->get_clock()->now();
-                        this->path_.header.stamp = stamp;
-                        for (size_t i = 0; i < this->path_.poses.size(); i++)
-                        {
-                                this->path_.poses[i].header.stamp = stamp;
-                                this->path_.poses[i].pose.position.z = i;
+                                        const auto & from = points_ordered.back().coord;
+                                        const auto & to = point->coord;
+                                        const double along = (to.first - from.first) * (robot_x - car_x) +
+                                            (to.second - from.second) * (robot_y - car_y);
+                                        if (along < 0.0) {break;}
+                                }
+                                points_ordered.push_back(*point);
                         }
-
-                        // 4、publish path
-                        this->path_pub_->publish(this->path_);
-
-                        RCLCPP_INFO(get_logger(), "----- print path's poses -----");
-                        for (size_t i = 0; i < this->path_.poses.size(); i++)
-                        {
-                                RCLCPP_INFO(get_logger(), "poses: (%.1f, %.1f)",
-                                        this->path_.poses[i].pose.position.x,
-                                        this->path_.poses[i].pose.position.y);
-                        }
-                                                 
-                        
-                        if (rclcpp::ok())
-                        {
-                                result->success = true;
-                                result->path = this->path_;
-                                result->poses = this->path_.poses;
-                                goal_handle->succeed(result);
-                                RCLCPP_INFO(get_logger(), "Goal succeed");
-                        }
-                }
-                catch(const std::exception& e)
-                {
-                        RCLCPP_ERROR(get_logger(), "catch std::exception: %s", e.what());
-                        result->success = false;
-                        result->reason = e.what();
-                        goal_handle->abort(result);
-                }
-                catch(const std::string& e)
-                {
-                        RCLCPP_INFO(get_logger(), "catch std::string exception: %s", e.c_str());
-                        result->success = false;
-                        result->reason = e;
-                        goal_handle->abort(result);
-                }                          
+                        path_generator_->process_(points_ordered, this->polygons_, this->path_inverse_,
+                            robot_pose, checker, report);
         }
 
         double ComputeRightEdgePathActionServer::theta_between_two_edges(Point seg1_pt1, Point seg1_pt2, Point seg2_pt1, Point seg2_pt2)
@@ -586,36 +557,28 @@ namespace garage_utils_pkg
                 }
         }
 
-        size_t ComputeRightEdgePathActionServer::get_current_polygon_index(double x, double y, std::vector<geometry_msgs::msg::Polygon> polygons)
+        StartPolygon ComputeRightEdgePathActionServer::selectStartPolygon(
+            double x, double y, const std::vector<geometry_msgs::msg::Polygon> & polygons)
         {
-                for (size_t i = 0; i < polygons_.size(); i++)
+                const Eigen::Vector2d position(x, y);
+                StartPolygon start;
+                for (size_t i = 0; i < polygons.size(); ++i)
                 {
-                        auto polygon = polygons[i];
-                        std::vector<std::pair<double, double>> polygon_segment_vec;
-                        for (size_t j = 0; j < polygon.points.size(); j++)
+                        std::vector<Eigen::Vector2d> boundary;
+                        for (const auto & point : polygons[i].points)
                         {
-                                auto point = polygon.points[j];
-                                std::pair<double, double> segment;
-                                segment.first = point.x;
-                                segment.second = point.y;
-                                polygon_segment_vec.push_back(segment);
+                                boundary.emplace_back(point.x, point.y);
                         }
-                        if (isPointInPolygon(x, y, polygon_segment_vec))
-                        {
-                                return i;
-                        }
-                        else
-                        {
-                                continue;
-                        }                 
+                        start.consider(i, position, boundary);
                 }
+                if (start.inside) {return start;}
 
+                // 矩形通道外沿用原有的接入距离算法。
                 double distance_polygon_min = std::numeric_limits<double>::max();
-                size_t index = 0;
 
-                for (size_t i = 0; i < polygons_.size(); i++)
+                for (size_t i = 0; i < polygons.size(); i++)
                 {
-                        auto polygon = polygons_[i];
+                        const auto & polygon = polygons[i];
                         double distance_side_min = std::numeric_limits<double>::max();
                         for (size_t j = 0; j < polygon.points.size(); j++)
                         {
@@ -630,20 +593,18 @@ namespace garage_utils_pkg
                         if (distance_side_min < distance_polygon_min)
                         {
                                 distance_polygon_min = distance_side_min;
-                                index = i;
+                                start.index = i;
                         }
                 }
-                return index;
+                start.boundary_distance = distance_polygon_min;
+                return start;
         }
 
-        std::vector<Point> ComputeRightEdgePathActionServer::generate_first_polygon(double robot_x, double robot_y, double car_x, double car_y,std::vector<geometry_msgs::msg::Polygon> &polygons)
+        std::vector<Point> ComputeRightEdgePathActionServer::generate_first_polygon(
+            double robot_x, double robot_y, double car_x, double car_y,
+            const geometry_msgs::msg::Polygon & polygon_first)
         {
                 RCLCPP_INFO(get_logger(), "robot_pose: (%f, %f)", robot_x, robot_y);
-
-                size_t current_index = get_current_polygon_index(robot_x, robot_y, polygons_);
-                RCLCPP_INFO(get_logger(), "current_index: %ld", current_index);
-                auto polygon_first = this->polygons_[current_index];                
-                this->polygons_.erase(polygons_.begin() + current_index);
 
                 // 找到起点边框的middle_long_line
                 EnhancedRect enhanced_rect;
@@ -756,54 +717,21 @@ namespace garage_utils_pkg
                 return fabs(cross) < 1e-8;
         }
 
-        bool ComputeRightEdgePathActionServer::isPointInPolygon(double px, double py, const std::vector<std::pair<double, double>>& polygon)
-        {
-                if (polygon.size() < 3) return false;
-
-                bool result = false;
-                int n = polygon.size();
-
-                for (int i = 0; i < n; ++i) 
-                {
-                        const auto& p1 = polygon[i];
-                        const auto& p2 = polygon[(i+1)%n];
-
-                        // 首先检查点是否在边上
-                        if (isPointOnSegment(px, py, p1.first, p1.second, p2.first, p2.second))
-                        return true;
-
-                        // 射线与边段的相交判断‌
-                        if ((p1.second > py) != (p2.second > py)) 
-                        {
-                                // 计算射线与边的交点x坐标‌:ml-citation{ref="1,2" data="citationList"}
-                                double intersectX = (p2.first - p1.first) * (py - p1.second) 
-                                                / (p2.second - p1.second) + p1.first;
-
-                                // 处理水平边的情况‌
-                                if (p1.second == p2.second) continue;
-
-                                // 判断交点是否在射线右侧
-                                if (px <= intersectX) 
-                                result = !result;
-                        }
-                }
-                return result;
-        }
-
         bool ComputeRightEdgePathActionServer::goal_checker(std::shared_ptr<const ComputeRightEdgePath::Goal> goal, std::string& reason)
         {
                 bool ret = true;
-
+                if (goal->polygons.empty()) {reason = "没有通道"; return false;}
                 auto polygons = goal->polygons;
                 for (size_t i = 0; i < polygons.size(); i++)
                 {
                         auto points = polygons[i].points;
-                        if (points.size() != 4)
+                        if (points.size() < 4)
                         {
-                                reason = "Every polygon shall have 4 points.";
+                                reason = "通道至少需要四个顶点";
                                 return false;
                         }
 
+                        if (points.size() > 4) {continue;}  // 多点边界由道路模型统一校验。
                         for (size_t j = 0; j < points.size() - 1; j++)
                         {
                                 for (size_t k = j + 1; k < points.size(); k++)

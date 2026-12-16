@@ -60,7 +60,7 @@ namespace garage_utils_pkg
         std::vector<std::pair<double, double>> middle_long_line;  // 矩形两条长边决定的遍历过程要覆盖的路径
         };
 
-        void assert_(bool condition, std::string error_msg)
+        inline void assert_(bool condition, std::string error_msg)
         {
                 if (!condition)
                 {

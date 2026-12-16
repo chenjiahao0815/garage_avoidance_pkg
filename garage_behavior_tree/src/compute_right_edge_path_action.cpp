@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <memory>
+#include "behaviortree_cpp_v3/action_node.h"
 #include <string>
 
 #include "garage_behavior_tree/compute_right_edge_path_action.hpp"
@@ -35,40 +37,6 @@ void ComputeRightEdgePathAction::on_tick()
   // RCLCPP_INFO(node_->get_logger(), "on tick set state %d", garage_utils_msgs::msg::State::GENERATE_PATH);
   setOutput("state", garage_utils_msgs::msg::State::GENERATE_PATH);
 
-  // just for test
-  // double rects_[][4][2] = {
-  //       {{1.0, 0.0}, {1.0, 20.0}, {-1.0, 20.0}, {-1.0, 0.0}},
-  //       {{1.5, 6.0}, {15.0, 6.0}, {15, 8.0}, {1.5, 8.0}},
-  //       {{1.5, 13.0}, {15.0, 13.0}, {15, 15.0}, {1.5, 15.0}},
-  //       {{-10.0, 20.5}, {10.0, 20.5}, {10.0, 22.5}, {-10, 22.5}},
-  //       {{10.5, 22.0}, {12.5, 22.0}, {12.5, 33.0}, {10.5, 33.0}},
-  //       {{-13.0, 10.0}, {-11.0, 30.0}, {-13.0, 30.0}, {-11.0, 10.0}}  // 打乱顺序
-  // };
-  // int number = 6;
-
-  // double car_coord[2] = {0.0 , 2.0};  // car的 x,y 坐标
-
-  // geometry_msgs::msg::PoseStamped car_pose;
-  // car_pose.header.frame_id = "map";
-  // car_pose.pose.position.x = car_coord[0];
-  // car_pose.pose.position.y = car_coord[1];
-  
-  // std::vector<geometry_msgs::msg::Polygon> polygons;
-  // for (int i = 0; i < number; i++)
-  // {
-  //         geometry_msgs::msg::Polygon polygon;
-  //         for (int j = 0; j < 4; j++)
-  //         {
-  //                 geometry_msgs::msg::Point32 point;
-  //                 point.x = rects_[i][j][0];
-  //                 point.y = rects_[i][j][1];
-  //                 polygon.points.push_back(point);
-  //         }
-  //         polygons.push_back(polygon);
-  // }
-
-  // goal_.car_pose = car_pose;
-  // goal_.polygons = polygons;
 }
 
 BT::NodeStatus ComputeRightEdgePathAction::on_success()
@@ -107,11 +75,39 @@ void ComputeRightEdgePathAction::halt()
   BtActionNode::halt();
 }
 
+// 多点通道已有逐段扫掠过的路径，直接交给控制器，避免规划器在 U 形转弯处抄近路。
+class UseFittedEdgePath : public BT::SyncActionNode
+{
+public:
+  using BT::SyncActionNode::SyncActionNode;
+
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<std::vector<geometry_msgs::msg::Polygon>>("polygons"),
+      BT::InputPort<nav_msgs::msg::Path>("edge_path"), BT::OutputPort<nav_msgs::msg::Path>("path")};
+  }
+
+  BT::NodeStatus tick() override
+  {
+    const auto polygons = getInput<std::vector<geometry_msgs::msg::Polygon>>("polygons");
+    if (!polygons || std::none_of(polygons.value().begin(), polygons.value().end(),
+      [](const auto & poly) {return poly.points.size() > 4;})) {
+      return BT::NodeStatus::FAILURE;
+    }
+    auto path = getInput<nav_msgs::msg::Path>("edge_path");
+    if (!path || path.value().poses.empty()) {return BT::NodeStatus::FAILURE;}
+    for (auto & pose : path.value().poses) {pose.pose.position.z = 0.0;}
+    setOutput("path", path.value());
+    return BT::NodeStatus::SUCCESS;
+  }
+};
+
 }  // namespace garage_utils_pkg
 
 #include "behaviortree_cpp_v3/bt_factory.h"
 BT_REGISTER_NODES(factory)
 {
+  factory.registerNodeType<garage_utils_pkg::UseFittedEdgePath>("UseFittedEdgePath");
   BT::NodeBuilder builder =
     [](const std::string & name, const BT::NodeConfiguration & config)
     {

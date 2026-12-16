@@ -59,6 +59,9 @@ list(APPEND plugin_libs compute_right_edge_path_action)
 add_library(find_car_avoidance_point_action SHARED src/find_car_avoidance_point_action.cpp)
 list(APPEND plugin_libs find_car_avoidance_point_action)
 
+add_library(check_parked_passability SHARED src/check_parked_passability.cpp)
+list(APPEND plugin_libs check_parked_passability)
+
 add_library(welt_model_node SHARED src/welt_model_node.cpp)
 list(APPEND plugin_libs welt_model_node)
 
@@ -68,6 +71,15 @@ list(APPEND plugin_libs is_car_moving)
 # wait_for_cars_gone
 add_library(wait_for_cars_gone SHARED src/wait_for_cars_gone.cpp)
 list(APPEND plugin_libs wait_for_cars_gone)
+
+add_library(stop_when_cars_gone SHARED src/stop_when_cars_gone.cpp)
+list(APPEND plugin_libs stop_when_cars_gone)
+
+add_library(wait_for_far_side SHARED src/wait_for_far_side.cpp)
+list(APPEND plugin_libs wait_for_far_side)
+
+add_library(far_side_guard SHARED src/far_side_guard.cpp)
+list(APPEND plugin_libs far_side_guard)
 
 foreach(bt_plugin ${plugin_libs})
   ament_target_dependencies(${bt_plugin} ${dependencies})
